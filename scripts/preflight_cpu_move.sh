@@ -24,8 +24,12 @@
 # minted while the genesis pioneer is the only addressable owner, so a thin fleet can run for months
 # with no escrow and nothing but one log line about it.  Check 4 is that case.
 #
-# EXIT: 0 ready, 1 one or more checks FAILED (this node would not come back by itself), 2 usage.
-# WARNs do not change the exit code; read them anyway.
+# IT ALSO ANSWERS THE PAST TENSE.  Check 2 asks whether this box has ALREADY moved -- a stranded node
+# needs the same facts as a healthy one (escrow, owners, validator key), but calling it "READY" would
+# be actively misleading, so the verdict says RECOVER NOW instead and leads with the command.
+#
+# EXIT: 0 ready for a future move.  4 already moved and recoverable now.  1 one or more checks
+# FAILED.  2 usage.  WARNs do not change the exit code; read them anyway.
 
 SCRIPT_DIR="${0:A:h}"
 source "$SCRIPT_DIR/../scripts/setup_env.sh" > /dev/null 2>&1
@@ -40,7 +44,7 @@ while (( $# )); do
     esac
 done
 
-typeset -i NFAIL=0 NWARN=0
+typeset -i NFAIL=0 NWARN=0 ALREADY_MOVED=0
 SEED_IP=""
 ok()   { print -r -- "  ok    $*" }
 warn() { print -r -- "  WARN  $*"; (( NWARN++ )) }
@@ -55,7 +59,7 @@ rpc() { curl -s --max-time 5 "${NODE/tcp:\/\//http://}/$1" 2>/dev/null }
 # tcp_open <host> <port> -- true when a TCP connection is accepted, and ALWAYS bounded.
 #
 # Two paths because neither is guaranteed: nc is not installed everywhere (without a fallback a
-# missing nc makes every owner look unreachable and fails check 7 for a reason that has nothing to do
+# missing nc makes every owner look unreachable and fails check 8 for a reason that has nothing to do
 # with the fleet), and ztcp, though a zsh builtin, has no timeout of its own -- an unroutable owner
 # would sit in a SYN retry for over a minute.  `timeout` bounds it at 4s.  Note ztcp takes no -q.
 tcp_open() {
@@ -105,7 +109,51 @@ PIONEER=$(jq -r '.pioneer_id // empty' "$QADENAHOME/config/node_params.json" 2>/
     || bad "cannot read pioneer_id from $QADENAHOME/config/node_params.json -- every check below depends on it"
 
 # ---------------------------------------------------------------------------------------------
-hdr "2. does the DEPLOYED binary write an escrow?"
+# ---------------------------------------------------------------------------------------------
+hdr "2. has this box ALREADY moved? (pre-flight, or post-mortem?)"
+# ---------------------------------------------------------------------------------------------
+# WITHOUT THIS, THE WHOLE REPORT IS MIS-FRAMED.  Every check below reads the same either way -- the
+# escrow, the owners, the validator key are the preconditions for recovery just as much as they are
+# readiness for a future move -- but "READY" is a wrong and dangerous word for a box whose sealed
+# state ALREADY belongs to another CPU.  So decide which document this is, first.
+#
+# READ-ONLY, deliberately.  check_sgx_platform.sh --show never writes; a bare run of it can.  And
+# only the three IDENTITY fields are compared here, by string equality: a CPUSVN that merely ROSE is
+# a microcode update, not a move, and judging that needs the guard's bytewise walk.  A CPUSVN
+# DOWNGRADE is therefore not detected here -- the guard catches it at start.
+_fp() { print -r -- "$1" | grep -o "$2=[^ ]*" | head -1 | cut -d= -f2- }
+moved_why=()
+if [[ -x "$qadenascripts/check_sgx_platform.sh" ]]; then
+    _show=$("$qadenascripts/check_sgx_platform.sh" --show 2>&1)
+    _now=$(print -r -- "$_show" | sed -n 's/^this machine: *//p')
+    _was=$(print -r -- "$_show" | sed -n 's/^recorded: *//p')
+    if [[ -z "$_was" || "$_was" == none* ]]; then
+        warn "no platform baseline recorded, so the fingerprint cannot be compared (see check 11)"
+    else
+        for _f in QE_ID PCE_ID AZURE_HOST; do
+            _a=$(_fp "$_now" "$_f"); _b=$(_fp "$_was" "$_f")
+            [[ -z "$_a" || -z "$_b" || "$_a" == "?" || "$_a" == "-" ]] && continue
+            [[ "$_a" != "$_b" ]] && moved_why+=("$_f changed: $_b -> $_a")
+        done
+        (( ${#moved_why} )) || ok "fingerprint matches the record -- this is the CPU the sealed state belongs to"
+    fi
+fi
+# The two things the node itself says once it has tried and failed.
+if [[ -r "$QADENAHOME/logs/qadena.log" ]]; then
+    grep -q "sealed state belongs to a different SGX platform" "$QADENAHOME/logs/qadena.log" 2>/dev/null \
+        && moved_why+=("the log carries check_sgx_platform.sh's REFUSING TO START")
+    grep -q "message authentication failed" "$QADENAHOME/logs/qadena.log" 2>/dev/null \
+        && moved_why+=("the log carries 'message authentication failed' -- an enclave already failed to unseal")
+fi
+
+if (( ${#moved_why} )); then
+    ALREADY_MOVED=1
+    bad "THIS BOX HAS ALREADY MOVED -- it needs recovery now, not preparation"
+    for _w in "${moved_why[@]}"; do print -r -- "        - $_w"; done
+    print -r -- "        Read the rest of this report as RECOVERY PRECONDITIONS, not readiness."
+fi
+
+hdr "3. does the DEPLOYED binary write an escrow?"
 # ---------------------------------------------------------------------------------------------
 # The escrow is only ever written by a build that contains it.  A box running a binary from before
 # that commit has no escrow and never will, however long it stays up -- and the fleet has been
@@ -122,11 +170,17 @@ else
 fi
 
 # ---------------------------------------------------------------------------------------------
-hdr "3. the sealed params file (what the move breaks)"
+hdr "4. the sealed params file (what the move breaks)"
 # ---------------------------------------------------------------------------------------------
 params=( "$QADENAHOME"/enclave_config/enclave_params_*.json(N) )
 if (( ${#params} )); then
-    ok "${#params} sealed params file(s); the move makes these unreadable, by design"
+    if (( ALREADY_MOVED )); then
+        print -r -- "  (info) ${#params} sealed params file(s) -- ALREADY unreadable on this CPU."
+        print -r -- "         Not counted as a blocker: it is the condition check 2 reported, and"
+        print -r -- "         recovery moves these aside.  Blockers are the checks BELOW."
+    else
+        ok "${#params} sealed params file(s); the move makes these unreadable, by design"
+    fi
     for p in $params; do print -r -- "        $p  ($(stat -c %y "$p"))"; done
 else
     warn "no sealed params file -- this node has never initialised an enclave, so there is nothing to lose (and nothing to recover)"
@@ -138,7 +192,7 @@ for d in enclave_data enclave_secrets; do
 done
 
 # ---------------------------------------------------------------------------------------------
-hdr "4. THE ESCROW -- the only thing that can bring the enclave key back"
+hdr "5. THE ESCROW -- the only thing that can bring the enclave key back"
 # ---------------------------------------------------------------------------------------------
 escrow="$QADENAHOME/enclave_config/private_params_escrow.json"
 ESC_SS="" ESC_PUBK=""
@@ -158,19 +212,19 @@ if [[ -s "$escrow" ]]; then
     if (( ${#params} )); then
         age=$(( $(stat -c %Y "$params[1]") - $(stat -c %Y "$escrow") ))
         (( age > 86400 )) \
-            && warn "the escrow is $(( age / 86400 ))d older than the params file -- grep the log (check 9) for a failing re-write" \
+            && warn "the escrow is $(( age / 86400 ))d older than the params file -- grep the log (check 10) for a failing re-write" \
             || ok "escrow is current against the params file"
     fi
 else
     bad "NO ESCROW at $escrow"
     print -r -- "        Without it this pioneer's enclave key cannot be recovered after a CPU move:"
     print -r -- "        it must be retired and re-joined as a NEW pioneer, and everything clients"
-    print -r -- "        encrypted to its old enclave key is lost.  See check 9 for the reason the"
+    print -r -- "        encrypted to its old enclave key is lost.  See check 10 for the reason the"
     print -r -- "        enclave gives; the usual one is that no SS key yet has owners besides this node."
 fi
 
 # ---------------------------------------------------------------------------------------------
-hdr "5. is the escrow the one the CHAIN agrees with?"
+hdr "6. is the escrow the one the CHAIN agrees with?"
 # ---------------------------------------------------------------------------------------------
 # restoreFromEscrow checks both of these against the chain BEFORE it asks any peer for a share, and
 # refuses on a mismatch.  Checking now costs two queries and turns a recovery-day refusal into
@@ -202,7 +256,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------------------------
-hdr "6. can the escrow be OPENED without this node? (the decisive check)"
+hdr "7. can the escrow be OPENED without this node? (the decisive check)"
 # ---------------------------------------------------------------------------------------------
 # Opening it takes a Shamir threshold of the SS key's owners, and THIS NODE'S OWN SHARE CANNOT COUNT:
 # it is encrypted to the very key being recovered.  So the question is always "enough OTHERS".
@@ -227,7 +281,7 @@ if [[ -n "$ESC_SS" ]]; then
 
     # Reachability, best effort.  Share gathering is an attested query to each owner's advertised
     # address; the authoritative test is the gather itself, which only happens during recovery.
-    hdr "7. are those other owners reachable from here?"
+    hdr "8. are those other owners reachable from here?"
     reach=0
     for o in $owners; do
         [[ "$o" == "$PIONEER" ]] && continue
@@ -243,28 +297,72 @@ if [[ -n "$ESC_SS" ]]; then
     (( reach >= need )) && ok "$reach reachable other owner(s) against threshold $need" \
                         || bad "only $reach reachable other owner(s), $need needed -- they must be UP during the recovery window"
 else
-    hdr "7. are those other owners reachable from here?"
-    warn "skipped: no SS key to check (see check 4)"
+    hdr "8. are those other owners reachable from here?"
+    warn "skipped: no SS key to check (see check 5)"
 fi
 
 # ---------------------------------------------------------------------------------------------
-hdr "8. the validator key"
+hdr "9. the validator key"
 # ---------------------------------------------------------------------------------------------
 # signer_enclave's loadKey prefers the sealed copy and falls back to the PLAINTEXT one, re-sealing it
 # for the new CPU.  That fallback is the only reason a moved validator is not stranded -- and
 # recover_enclave_after_cpu_move.sh hard-fails up front if the plaintext is missing.
 plain="$QADENAHOME/config/priv_validator_key.json"
 sealed="$QADENAHOME/enclave_config/priv_validator_key.json"
-vp=$(rpc status | jq -r '.result.validator_info.voting_power // "0"')
+
+# THE NODE THAT ANSWERS /status IS NOT NECESSARILY THIS NODE.  validator_info identifies the
+# RESPONDER, so with --node pointing at a peer -- the normal case during a recovery, when the local
+# node will not start -- both the address and the voting power taken from it belonged to the PEER.
+# That made this check FAIL on a perfectly good box (observed: the peer's A873419... against this
+# node's 10C5104...) and made check 12 report the wrong node's stake.
+#
+# So validator_info is trusted ONLY on the loopback.  Otherwise this node's identity comes from its
+# own key file, and everything else is looked up by that address in the chain's validator set.
+_node_host="${${NODE#*://}%%:*}"
+case "$_node_host" in
+    127.0.0.1|localhost|0.0.0.0) _node_is_local=1 ;;
+    *)                           _node_is_local=0 ;;
+esac
+
+VALS=$(rpc 'validators?per_page=200')
+plain_addr=""
+[[ -f "$plain" ]] && plain_addr=$(jq -r '.address // empty' "$plain" | tr 'a-f' 'A-F')
+
+MY_ADDR="" ; addr_src=""
+if (( _node_is_local )); then
+    MY_ADDR=$(rpc status | jq -r '.result.validator_info.address // empty' | tr 'a-f' 'A-F')
+    [[ -n "$MY_ADDR" ]] && addr_src="this node's own /status"
+fi
+if [[ -z "$MY_ADDR" && -n "$plain_addr" ]]; then
+    MY_ADDR="$plain_addr"
+    addr_src="config/priv_validator_key.json ($NODE is not this node, so /status cannot say)"
+fi
+[[ -n "$MY_ADDR" ]] && print -r -- "        validator address: $MY_ADDR  (from $addr_src)"
+
+# Voting power BY ADDRESS, not from validator_info -- correct whoever answered the query.
+vp=0
+[[ -n "$MY_ADDR" ]] && vp=$(print -r -- "$VALS" \
+    | jq -r --arg a "$MY_ADDR" '[.result.validators[]? | select((.address|ascii_upcase)==$a) | .voting_power|tonumber] | add // 0')
 [[ -f "$sealed" ]] && ok "sealed validator key present (unreadable after the move -- expected)" \
                    || warn "no sealed validator key at $sealed"
 if [[ -f "$plain" ]]; then
     ok "plaintext validator key present -- signer_enclave can re-seal for the new CPU"
-    pa=$(jq -r '.address // empty' "$plain" | tr 'a-f' 'A-F')
-    na=$(rpc status | jq -r '.result.validator_info.address // empty' | tr 'a-f' 'A-F')
-    if [[ -n "$pa" && -n "$na" ]]; then
-        [[ "$pa" == "$na" ]] && ok "it is the key this node is validating with ($pa)" \
-            || bad "the plaintext key is $pa but this node validates as $na -- the fallback would re-seal the WRONG key and the validator would stop signing"
+    if (( _node_is_local )) && [[ -n "$plain_addr" && -n "$MY_ADDR" ]]; then
+        # The strong check, and only possible against our own node: /status says who we validate as.
+        [[ "$plain_addr" == "$MY_ADDR" ]] && ok "it is the key this node is validating with ($plain_addr)" \
+            || bad "the plaintext key is $plain_addr but this node validates as $MY_ADDR -- the fallback would re-seal the WRONG key and the validator would stop signing"
+    elif [[ -n "$plain_addr" ]]; then
+        # The weaker one, which is all a remote query can honestly support: is this key a validator
+        # on this chain at all?  It cannot prove the key is THIS box's -- only the box can say that.
+        if print -r -- "$VALS" | jq -e --arg a "$plain_addr" \
+               '[.result.validators[]? | select((.address|ascii_upcase)==$a)] | length > 0' > /dev/null 2>&1; then
+            ok "the plaintext key ($plain_addr) is in the chain's validator set"
+            print -r -- "        NOT verified as THIS node's: $NODE is a peer, and /status would answer"
+            print -r -- "        with ITS identity.  To check strictly, re-run on the box with no --node"
+            print -r -- "        once the node is up, or compare this address to your own records."
+        else
+            warn "the plaintext key ($plain_addr) is not in the chain's validator set -- expected if this node is not a validator, a problem if it is"
+        fi
     fi
 elif [[ "${vp:-0}" != "0" ]]; then
     bad "this node is a validator (voting power $vp) and there is NO plaintext $plain -- recovery refuses to start without it; restore it from your offline backup BEFORE the move"
@@ -273,7 +371,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------------------------
-hdr "9. what the enclave itself says about the escrow"
+hdr "10. what the enclave itself says about the escrow"
 # ---------------------------------------------------------------------------------------------
 # The enclave logs its own decision every time it reconsiders, and that decision is authoritative in
 # a way nothing above is -- owner counts here come from the chain, but the writer uses its own view.
@@ -297,7 +395,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------------------------
-hdr "10. will the move be CAUGHT before the enclaves try to unseal?"
+hdr "11. will the move be CAUGHT before the enclaves try to unseal?"
 # ---------------------------------------------------------------------------------------------
 # run.sh calls check_sgx_platform.sh, which refuses (exit 3) when the platform fingerprint changed.
 # Without a fingerprint source it only WARNS and continues -- the node then starts and dies deep
@@ -317,9 +415,9 @@ fi
 [[ -r /var/lib/hyperv/.kvp_pool_3 ]] && ok "Azure Hyper-V host name available as a second signal"
 
 # ---------------------------------------------------------------------------------------------
-hdr "11. does the CHAIN stop while this box is down?"
+hdr "12. does the CHAIN stop while this box is down?"
 # ---------------------------------------------------------------------------------------------
-tot=$(rpc 'validators?per_page=200' | jq -r '[.result.validators[]?.voting_power|tonumber] | add // 0')
+tot=$(print -r -- "$VALS" | jq -r '[.result.validators[]?.voting_power|tonumber] | add // 0')
 if [[ "${tot:-0}" != "0" && "${vp:-0}" != "0" ]]; then
     pct=$(( 100.0 * vp / tot ))
     printf "        this node %s of %s voting power (%.1f%%)\n" "$vp" "$tot" "$pct"
@@ -336,7 +434,7 @@ bt=$(rpc status | jq -r '.result.sync_info.latest_block_time // empty')
 [[ -n "$h" ]] && print -r -- "        height $h at $bt (compare that TIME to the wall clock -- catching_up lies)"
 
 # ---------------------------------------------------------------------------------------------
-hdr "12. off-box copies you want before the window"
+hdr "13. off-box copies you want before the window"
 # ---------------------------------------------------------------------------------------------
 # Not a check of the box so much as of your backups: these are the files recovery cannot invent.
 for f in "$escrow" "$plain" "$QADENAHOME/config/node_params.json" "$record"; do
@@ -349,10 +447,32 @@ print -r -- "        NOT -- treat that copy as a secret."
 # ---------------------------------------------------------------------------------------------
 hdr "verdict"
 # ---------------------------------------------------------------------------------------------
-# The seed for the recovery command: the first owner check 7 already reached.  Probing them again
+# The seed for the recovery command: the first owner check 8 already reached.  Probing them again
 # here only repeated work and could disagree with what was printed above.
 seed="$SEED_IP"
-if (( NFAIL == 0 )); then
+# TWO DIFFERENT VERDICTS, because check 2 decided which document this is.  Telling someone whose
+# sealed state is already stranded that they are "READY" would be worse than saying nothing.
+if (( ALREADY_MOVED )); then
+    # check 2's own FAIL is in NFAIL; the blockers are whatever else failed.
+    typeset -i blockers=$(( NFAIL - 1 ))
+    if (( blockers <= 0 )); then
+        print -r -- "  RECOVER NOW -- this box's sealed state belongs to another CPU, and every"
+        print -r -- "  precondition for recovery is met ($NWARN warning(s)):"
+        print -r -- ""
+        print -r -- "      $qadenascripts/stop_qadena.sh"
+        print -r -- "      $qadenascripts/recover_enclave_after_cpu_move.sh --seed tcp://${seed:-<healthy peer>}:26657"
+        print -r -- ""
+        print -r -- "  It moves ONLY the sealed params file aside (dated backup, nothing deleted),"
+        print -r -- "  restores the enclave key from the escrow, and re-seals for this CPU.  No"
+        print -r -- "  transaction is broadcast, so it works while the chain is halted.  The seed must"
+        print -r -- "  run THIS node's enclave measurement and the SS key's other owners must be up."
+    else
+        print -r -- "  CANNOT RECOVER YET -- the sealed state belongs to another CPU AND $blockers other"
+        print -r -- "  check(s) failed.  Fix those first: recover_enclave_after_cpu_move.sh refuses to"
+        print -r -- "  start without the escrow and, for a validator, the plaintext validator key --"
+        print -r -- "  and nothing it does can invent either one."
+    fi
+elif (( NFAIL == 0 )); then
     print -r -- "  READY -- $NWARN warning(s).  After the move, if the node does not come back:"
     print -r -- "      $qadenascripts/stop_qadena.sh"
     print -r -- "      $qadenascripts/recover_enclave_after_cpu_move.sh --seed tcp://${seed:-<healthy peer>}:26657"
@@ -366,4 +486,7 @@ fi
 print -r -- ""
 print -r -- "  One honest limit: this recovery path is validated on DEBUG enclaves (M1-M4)."
 print -r -- "  Real SGX is untested.  Have a rebuild-and-rejoin plan as well."
+if (( ALREADY_MOVED )); then
+    (( NFAIL - 1 <= 0 )) && exit 4 || exit 1
+fi
 (( NFAIL == 0 )) && exit 0 || exit 1
