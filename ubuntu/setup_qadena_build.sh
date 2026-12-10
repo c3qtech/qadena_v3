@@ -226,7 +226,7 @@ if [ "$(uname -m)" = "x86_64" ]; then
     fi
 
     # check if running in Alicloued
-    if curl --max-time 3 -s "http://100.100.100.200/latest/meta-data/instance/instance-type" > /dev/nulll 2>&1 ; then
+    if curl --max-time 3 -s "http://100.100.100.200/latest/meta-data/instance/instance-type" > /dev/null 2>&1 ; then
         echo "Running in Alibaba, installing a default sgx_default_qcnl.conf that points to Alibaba PCCS"
         # View the region of the instance.
         token=$(curl -s -X PUT -H "X-aliyun-ecs-metadata-token-ttl-seconds: 5" "http://100.100.100.200/latest/api/token")

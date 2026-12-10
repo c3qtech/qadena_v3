@@ -7,11 +7,13 @@
 #   QADENA_ACCEPT_PLATFORM_CHANGE=1 scripts/check_sgx_platform.sh
 #                                            accept the current platform and re-record it
 #
-# WHY.  The enclaves seal with the PRODUCT key (ecrypto.SealWithProductKey), which SGX derives from
-# a root key fused into the physical CPU.  A sealed file opens only on the CPU that wrote it, and
-# only at a CPUSVN no LOWER than the one it was sealed at.  A cloud VM can land on a different
-# physical host without anything inside it changing -- an Azure deallocate, resize, redeploy or
-# service-healing does exactly that -- and then every sealed file fails with
+# WHY.  SGX sealing keys -- product and unique alike -- derive from a root key fused into the
+# PHYSICAL CPU.  enclave_params_<uid>.json is sealed with the UNIQUE key (SealWithUniqueKey; it was
+# the product key until e24f9094, and that change moved who can open the file, NOT whether a CPU
+# move breaks it).  So it opens only on the CPU that wrote it, and only at a CPUSVN no LOWER than
+# the one it was sealed at.  A cloud VM can land on a different physical host without anything
+# inside it changing -- an Azure deallocate, resize, redeploy or service-healing does exactly
+# that -- and then every sealed file fails with
 #     cipher: message authentication failed
 # from deep inside the enclaves, after the node has started.  That is how c3q-mainnet's Azure
 # validator came back on 2026-10-14: signer_enclave could not open the validator key, the node
@@ -29,6 +31,21 @@
 # update: sealed data still opens, so the record is updated and the run continues.  A node with no
 # sealed state yet just records.  A machine with no fingerprint source warns and continues -- this
 # check must never be the reason a node that could run does not.
+
+# ARGUMENTS BEFORE setup_env.sh, for two reasons.  --help has to answer on a machine where that
+# cannot be sourced at all, and AN UNKNOWN FLAG MUST BE AN ERROR: `--shwo` used to fall through the
+# single --show test and run the live check, which is not read-only -- it can rewrite the platform
+# record.  Exits 2, which no other path uses, so a caller can tell usage from the 3 below.
+case "${1:-}" in
+    -h|--help)
+        # THE HEADER IS THE HELP TEXT, printed from line 3 to the first non-comment line.  A fixed
+        # line range here goes stale the moment the header is edited -- this cannot.
+        awk 'NR < 3 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+        exit 0 ;;
+    ""|--show) ;;
+    *)  print -u2 "check_sgx_platform.sh: unknown argument '$1' -- try --help"
+        exit 2 ;;
+esac
 
 SCRIPT_DIR="${0:A:h}"
 source "$SCRIPT_DIR/../scripts/setup_env.sh" > /dev/null 2>&1
