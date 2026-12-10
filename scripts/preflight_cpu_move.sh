@@ -343,6 +343,54 @@ fi
 vp=0
 [[ -n "$MY_ADDR" ]] && vp=$(print -r -- "$VALS" \
     | jq -r --arg a "$MY_ADDR" '[.result.validators[]? | select((.address|ascii_upcase)==$a) | .voting_power|tonumber] | add // 0')
+# IS THIS A VALIDATOR AT ALL?  It decides whether a missing plaintext key is fatal or irrelevant,
+# and the obvious test is the wrong one: CometBFT writes a priv_validator_key.json on EVERY node at
+# init, validator or not, so its presence proves nothing.  Two chain-side answers, both of which
+# work with the local node down:
+#
+#   voting power > 0 for our address    bonded right now
+#   departedHeight > 0 on our pioneer   it WAS one, and left the bonded set at that height
+#
+# The second matters because a jailed or unbonded validator has no voting power but still owns a
+# consensus key the chain remembers -- calling that "not a validator" would wave through a missing
+# plaintext key that strands it on the way back.
+IS_VALIDATOR=0 ; val_src=""
+if [[ "${vp:-0}" != "0" ]]; then
+    IS_VALIDATOR=1 ; val_src="bonded now, voting power $vp"
+else
+    _dep=$(ipk_field "$PIONEER" departedHeight)
+    if [[ -n "$_dep" && "$_dep" != "0" && "$_dep" != "null" ]]; then
+        IS_VALIDATOR=1 ; val_src="not bonded now, but its validator left the set at height $_dep"
+    fi
+fi
+# THIRD SIGNAL, and the only one that sees a validator which never bonded or has fully unbonded:
+# the STAKING register.  A pioneer's registry pubKID and its validator operator address are the same
+# 20 bytes in different bech32 clothing -- qadena1<data><csum> and qadenavaloper1<data><csum> share
+# <data> exactly (the checksum differs because it covers the HRP, hence dropping the last 6 chars).
+# So the valoper is DERIVED from the pubKID, not guessed.  See scripts/qadena_status.sh.
+#
+# Only asked when the cheaper two said no, so the common case costs nothing.
+if (( ! IS_VALIDATOR )) && [[ "$PWALLET" == qadena1* ]]; then
+    _d=${PWALLET#qadena1}; _d=${_d%??????}
+    _stake=$("$qadenabin/qadenad" query staking validators --node "$NODE" --limit 1000 -o json 2>/dev/null \
+        | jq -c --arg d "$_d" '[.validators[]? | select(.operator_address | startswith("qadenavaloper1"+$d))][0] // empty' 2>/dev/null)
+    if [[ -n "$_stake" ]]; then
+        _st=$(print -r -- "$_stake" | jq -r '.status // "?"')
+        _jl=$(print -r -- "$_stake" | jq -r '.jailed // false')
+        _op=$(print -r -- "$_stake" | jq -r '.operator_address // "?"')
+        IS_VALIDATOR=1
+        val_src="staking records $_op as $_st (jailed=$_jl)"
+    fi
+fi
+
+if (( IS_VALIDATOR )); then
+    ok "this node IS a validator ($val_src)"
+else
+    print -r -- "        not a validator as far as the chain is concerned -- no voting power for this"
+    print -r -- "        address, departedHeight ${_dep:-0}, and no staking entry for the valoper derived"
+    print -r -- "        from its pubKID.  A missing plaintext key is then harmless."
+fi
+
 [[ -f "$sealed" ]] && ok "sealed validator key present (unreadable after the move -- expected)" \
                    || warn "no sealed validator key at $sealed"
 if [[ -f "$plain" ]]; then
@@ -364,10 +412,10 @@ if [[ -f "$plain" ]]; then
             warn "the plaintext key ($plain_addr) is not in the chain's validator set -- expected if this node is not a validator, a problem if it is"
         fi
     fi
-elif [[ "${vp:-0}" != "0" ]]; then
-    bad "this node is a validator (voting power $vp) and there is NO plaintext $plain -- recovery refuses to start without it; restore it from your offline backup BEFORE the move"
+elif (( IS_VALIDATOR )); then
+    bad "this node IS a validator ($val_src) and there is NO plaintext $plain -- recovery refuses to start without it; restore it from your offline backup FIRST.  No peer has this key"
 else
-    warn "no plaintext validator key, and this node reports no voting power -- fine if it is not a validator"
+    warn "no plaintext validator key, and the chain shows no validator for this node -- fine if it is not one"
 fi
 
 # ---------------------------------------------------------------------------------------------
